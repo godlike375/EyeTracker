@@ -1,3 +1,4 @@
+import os
 from PySide6.QtWidgets import QMainWindow, QFileDialog, QLabel, QProgressBar, QStatusBar
 from PySide6.QtCore import QTimer, Qt, Signal
 from pathlib import Path
@@ -11,9 +12,16 @@ from tracker.utils.error_handler import ErrorHandler
 from tracker.utils.state_machine import StateMachine
 from model.interfaces import StatusMessage
 from model.laser_controller import LaserController, LaserConfig
+from model.filter_controller import CameraFilterController, FilterConfig
 from model.virtual_laser_controller import VirtualLaserController
 from model.area_controller import AreaController
 from model.calibration_controller import CalibrationController
+from model.laser_pattern_tracker import (
+    LaserPatternTracker,
+    TrackerParams,
+    auto_tune_cutoff,
+    compute_intensity_map,
+)
 from view.gl_widget import OpenGLVideoWidget
 from view.settings_dialog import SettingsDialog
 from view.toast import ToastManager
@@ -35,7 +43,8 @@ class MainWindow(QMainWindow):
     calibration_point = Signal(int, int, int)
 
     def __init__(self, adapter: VideoAdapter, stop_event, source_queue, roi_array,
-                 stabilize_flag=None, stabilize_crop=None, stabilize_window=None):
+                 stabilize_flag=None, stabilize_crop=None, stabilize_window=None,
+                 camera_id_val=None):
         super().__init__()
         self.adapter = adapter
         self.stop_event = stop_event
@@ -44,6 +53,7 @@ class MainWindow(QMainWindow):
         self.stabilize_flag = stabilize_flag
         self.stabilize_crop = stabilize_crop
         self.stabilize_window = stabilize_window
+        self.camera_id_val = camera_id_val
         self.detector = None
         self.last_roi = None
 
@@ -64,7 +74,7 @@ class MainWindow(QMainWindow):
         self.settings = AppSettings({
             "render_fps": {"value": 30, "min": 1, "max": 144},
             "rotate_degree": {"value": 0, "min": 0, "max": 270},
-            "camera_id": {"value": 0, "min": 0, "max": 10},
+            "camera_id": {"value": 1, "min": 0, "max": 10},
             "target_fps": {"value": 120, "min": 15, "max": 240},
             "detector_fps": {"value": 60, "min": 15, "max": 120},
             "eyes_count": {"value": 1, "min": 1, "max": 2},
@@ -83,6 +93,9 @@ class MainWindow(QMainWindow):
             "laser_debug": False,
             "virtual_laser": {"value": True},
             "virtual_laser_speed": {"value": 6000, "min": 100, "max": 200000},
+            "filter_serial_port": {"value": 2, "min": 0, "max": 20},
+            "filter_baud_rate": {"value": 19200, "min": 9600, "max": 115200},
+            "filter_debug": False,
             "language": i18n.DEFAULT_LANGUAGE,
             "use_haar": {"value": False},
             "use_yolo": {"value": True},
@@ -102,6 +115,21 @@ class MainWindow(QMainWindow):
             "stabilization_crop": {"value": 0.85, "min": 0.70, "max": 0.98},
             "stabilization_window": {"value": 15, "min": 3, "max": 60},
         })
+        self._default_settings = self.settings.to_dict()
+        self._settings_file = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "settings.json",
+        )
+        if os.path.exists(self._settings_file):
+            try:
+                self.settings.load(self._settings_file)
+            except Exception as e:
+                print(f"Failed to load settings from {self._settings_file}: {e}")
+        if self.camera_id_val is not None:
+            cam_id = int(self.settings.camera_id)
+            if self.camera_id_val.value != cam_id:
+                self.camera_id_val.value = cam_id
+                self.source_queue.put(cam_id)
         if self.stabilize_flag is not None:
             self.stabilize_flag.value = bool(self.settings.use_stabilization)
         if self.stabilize_crop is not None:
@@ -112,6 +140,9 @@ class MainWindow(QMainWindow):
         i18n.set_language(self.settings.language)
         self._tracking_running = False
         self._calibrating = False
+        self._laser_search_enabled = False
+        self._laser_search_tracker = None
+        self._laser_search_params = None
 
         self._setup_status_bar()
         self._setup_progress_bar()
@@ -177,11 +208,23 @@ class MainWindow(QMainWindow):
         manual_menu.addAction(tr('manual.bottom_right'), lambda: self._move_laser(2))
         manual_menu.addAction(tr('manual.bottom_left'), lambda: self._move_laser(3))
 
+        filter_menu = bar.addMenu(tr('menu.filter'))
+        filter_menu.addAction(tr('filter.set'), self._set_camera_filter)
+        filter_menu.addAction(tr('filter.remove'), self._remove_camera_filter)
+        filter_menu.addSeparator()
+        filter_menu.addAction(tr('filter.ir_on'), self._enable_ir_led)
+        filter_menu.addAction(tr('filter.ir_off'), self._disable_ir_led)
+
         tracking_menu = bar.addMenu(tr('menu.tracking'))
         self.start_tracking_action = tracking_menu.addAction(tr('tracking.start'), self._start_tracking)
         self.stop_tracking_action = tracking_menu.addAction(tr('tracking.stop'), self._stop_tracking)
         self.start_tracking_action.setEnabled(False)
         self.stop_tracking_action.setEnabled(self._tracking_running)
+        tracking_menu.addSeparator()
+        self.laser_search_action = tracking_menu.addAction(tr('tracking.laser_search'))
+        self.laser_search_action.setCheckable(True)
+        self.laser_search_action.setChecked(self._laser_search_enabled)
+        self.laser_search_action.toggled.connect(self._toggle_laser_search)
 
         view_menu = bar.addMenu(tr('menu.view'))
         view_menu.addAction(tr('view.rotate0'), lambda: self._rotate(0))
@@ -225,8 +268,49 @@ class MainWindow(QMainWindow):
     def _toggle_log_panel(self, checked: bool):
         self.log_panel.setVisible(checked)
 
+    def _reset_laser_search(self):
+        self._laser_search_tracker = LaserPatternTracker(max_lost_frames=12, confirm_needed=2) if self._laser_search_enabled else None
+        self._laser_search_params = None
+
+    def _toggle_laser_search(self, checked: bool):
+        self._laser_search_enabled = bool(checked)
+        self._reset_laser_search()
+        msg = tr('status.laser_search_on') if checked else tr('status.laser_search_off')
+        self._update_status(msg)
+
+    def process_laser_search(self, frame):
+        if not self._laser_search_enabled or frame is None or frame.size == 0:
+            return None
+        raw_map = compute_intensity_map(frame)
+        if self._laser_search_tracker is None:
+            self._laser_search_tracker = LaserPatternTracker(max_lost_frames=12, confirm_needed=2)
+        if self._laser_search_params is None:
+            cutoff = auto_tune_cutoff(raw_map)
+            self._laser_search_params = TrackerParams(
+                cutoff=cutoff,
+                min_diff=20.0,
+                min_peak=25.0,
+                gate_pad=60,
+            )
+        det, _, _, gate_circle = self._laser_search_tracker.step(raw_map, self._laser_search_params)
+        return det, self._laser_search_tracker.locked, gate_circle
+
     def _toggle_stabilization(self, checked: bool):
         self.settings.use_stabilization = checked
+        self._settings_file = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "settings.json",
+        )
+        if os.path.exists(self._settings_file):
+            try:
+                self.settings.load(self._settings_file)
+            except Exception as e:
+                print(f"Failed to load settings from {self._settings_file}: {e}")
+        if self.camera_id_val is not None:
+            cam_id = int(self.settings.camera_id)
+            if self.camera_id_val.value != cam_id:
+                self.camera_id_val.value = cam_id
+                self.source_queue.put(cam_id)
         if self.stabilize_flag is not None:
             self.stabilize_flag.value = checked
         msg = tr('status.stabilization_on') if checked else tr('status.stabilization_off')
@@ -244,6 +328,13 @@ class MainWindow(QMainWindow):
         self._laser_debug = self.settings.laser_debug
         self._virtual_laser = bool(self.settings.virtual_laser)
         self.laser = self._make_laser_controller(self._laser_config, self._laser_debug)
+        self._filter_config = FilterConfig.from_settings(self.settings)
+        self._filter_debug = bool(self.settings.filter_debug)
+        self.filter_controller = CameraFilterController(
+            notifier=self,
+            config=self._filter_config,
+            debug_on=self._filter_debug,
+        )
         self.area = AreaController(
             min_xy=-self.settings.max_laser_range,
             max_xy=self.settings.max_laser_range,
@@ -255,6 +346,7 @@ class MainWindow(QMainWindow):
             notifier=self,
             spot_provider=self._spot_provider(),
             on_corner=lambda index, point: self.calibration_point.emit(index, int(point.x), int(point.y)),
+            filter_controller=self.filter_controller,
         )
         self.state_control = StateMachine([
             ('laser connected', False, 'Connect the laser'),
@@ -264,6 +356,7 @@ class MainWindow(QMainWindow):
         if self.laser.is_initialized:
             self.laser.start()
         self.state_control.change_state('laser connected', self.laser.is_initialized)
+        self._update_tracking_availability()
 
     def _make_laser_controller(self, config: LaserConfig, debug: bool):
         if self.settings.virtual_laser:
@@ -284,18 +377,43 @@ class MainWindow(QMainWindow):
         new_config = LaserConfig.from_settings(self.settings)
         new_debug = self.settings.laser_debug
         new_virtual = bool(self.settings.virtual_laser)
-        if (new_config == self._laser_config and new_debug == self._laser_debug
-                and new_virtual == self._virtual_laser):
-            return
-        self._laser_config = new_config
-        self._laser_debug = new_debug
-        self._virtual_laser = new_virtual
-        self.laser.stop()
-        self.laser = self._make_laser_controller(new_config, new_debug)
-        self.area = AreaController(
-            min_xy=-self.settings.max_laser_range,
-            max_xy=self.settings.max_laser_range,
+        new_filter_config = FilterConfig.from_settings(self.settings)
+        new_filter_debug = bool(self.settings.filter_debug)
+
+        laser_changed = (
+            new_config != self._laser_config
+            or new_debug != self._laser_debug
+            or new_virtual != self._virtual_laser
         )
+        filter_changed = (
+            new_filter_config != self._filter_config
+            or new_filter_debug != self._filter_debug
+        )
+        if not laser_changed and not filter_changed:
+            return
+
+        if filter_changed:
+            self._filter_config = new_filter_config
+            self._filter_debug = new_filter_debug
+            if hasattr(self, "filter_controller") and self.filter_controller is not None:
+                self.filter_controller.stop()
+            self.filter_controller = CameraFilterController(
+                notifier=self,
+                config=new_filter_config,
+                debug_on=new_filter_debug,
+            )
+
+        if laser_changed:
+            self._laser_config = new_config
+            self._laser_debug = new_debug
+            self._virtual_laser = new_virtual
+            self.laser.stop()
+            self.laser = self._make_laser_controller(new_config, new_debug)
+            self.area = AreaController(
+                min_xy=-self.settings.max_laser_range,
+                max_xy=self.settings.max_laser_range,
+            )
+
         self.calibration = CalibrationController(
             laser=self.laser,
             area=self.area,
@@ -303,11 +421,15 @@ class MainWindow(QMainWindow):
             notifier=self,
             spot_provider=self._spot_provider(),
             on_corner=lambda index, point: self.calibration_point.emit(index, int(point.x), int(point.y)),
+            filter_controller=self.filter_controller,
         )
-        if self.laser.is_initialized:
-            self.laser.start()
-        if hasattr(self, "state_control"):
-            self.state_control.change_state('laser connected', self.laser.is_initialized)
+        if laser_changed:
+            if self.laser.is_initialized:
+                self.laser.start()
+            if hasattr(self, "state_control"):
+                self.state_control.change_state('laser connected', self.laser.is_initialized)
+            self._tracking_running = False
+            self._update_tracking_availability()
 
     def _apply_laser_speed(self):
         if hasattr(self.laser, "set_speed"):
@@ -427,10 +549,15 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Select Video")
         if path:
             self.source_queue.put(path)
+            self._reset_laser_search()
             self._update_status(tr('status.opened_video', path=path))
 
     def _open_camera(self):
-        self.source_queue.put(None)
+        cam_id = int(self.settings.camera_id)
+        if self.camera_id_val is not None:
+            self.camera_id_val.value = cam_id
+        self.source_queue.put(cam_id)
+        self._reset_laser_search()
         self._update_status(tr('status.using_camera'))
 
     SETTINGS_SECTIONS = [
@@ -477,6 +604,11 @@ class MainWindow(QMainWindow):
             ("virtual_laser", "set.virtual_laser"),
             ("virtual_laser_speed", "set.virtual_laser_speed"),
         ]),
+        ("set.section.filter", [
+            ("filter_serial_port", "set.filter_serial_port"),
+            ("filter_baud_rate", "set.filter_baud_rate"),
+            ("filter_debug", "set.filter_debug"),
+        ]),
         ("set.section.overlay", [
             ("paint_color_r", "set.paint_color_r"),
             ("paint_color_g", "set.paint_color_g"),
@@ -492,7 +624,16 @@ class MainWindow(QMainWindow):
         ]
         all_fields = [f for _, fields in self.SETTINGS_SECTIONS for f in fields]
         tooltips = {name: tr(f'tip.{name}') for name, _ in all_fields}
-        if SettingsDialog(self.settings, tooltips=tooltips, parent=self, sections=sections).exec():
+        prev_camera_id = [self.settings.camera_id]
+
+        def apply_settings():
+            if self.settings.camera_id != prev_camera_id[0]:
+                cam_id = int(self.settings.camera_id)
+                prev_camera_id[0] = self.settings.camera_id
+                if self.camera_id_val is not None:
+                    self.camera_id_val.value = cam_id
+                self.source_queue.put(cam_id)
+                self._reset_laser_search()
             self.gl_widget.timer.setInterval(1000 // self.settings.render_fps)
             self.adapter.rotate_degree.value = self.settings.rotate_degree
             self.gl_widget.set_rotate_degree(self.settings.rotate_degree)
@@ -507,7 +648,22 @@ class MainWindow(QMainWindow):
             self._restart_laser()
             self._apply_laser_speed()
             self.last_roi = None
+            try:
+                self.settings.save(self._settings_file)
+            except Exception as e:
+                print(f"Failed to save settings to {self._settings_file}: {e}")
             self._update_status(tr('status.settings_updated'))
+
+        dialog = SettingsDialog(
+            self.settings,
+            tooltips=tooltips,
+            parent=self,
+            sections=sections,
+            defaults=self._default_settings,
+            on_apply=apply_settings,
+        )
+        if dialog.exec():
+            apply_settings()
 
     def _calibrate_laser(self):
         if not self.laser.is_initialized:
@@ -532,6 +688,25 @@ class MainWindow(QMainWindow):
         target = self.laser.laser_borders[corner_index]
         self._update_status(tr('status.moving_laser', pos=target.to_tuple()))
         self.laser.set_new_position(target)
+
+    def _run_filter_action(self, action, success_key: str):
+        if not hasattr(self, "filter_controller") or not self.filter_controller.is_initialized:
+            self.notify(tr('status.filter_not_connected'), StatusMessage.WARNING)
+            return
+        if action():
+            self.notify(tr(success_key), StatusMessage.INFO)
+
+    def _set_camera_filter(self):
+        self._run_filter_action(self.filter_controller.set_filter, 'status.filter_set')
+
+    def _remove_camera_filter(self):
+        self._run_filter_action(self.filter_controller.remove_filter, 'status.filter_removed')
+
+    def _enable_ir_led(self):
+        self._run_filter_action(self.filter_controller.enable_ir_led, 'status.ir_led_on')
+
+    def _disable_ir_led(self):
+        self._run_filter_action(self.filter_controller.disable_ir_led, 'status.ir_led_off')
 
     def _run_auto_calibration(self):
         if not self.laser.is_initialized:
@@ -602,10 +777,12 @@ class MainWindow(QMainWindow):
         self._update_status(tr('status.area_calibrated_manual'))
         self.state_control.change_state('area calibrated')
         self.notify(tr('status.area_calibrated'), StatusMessage.INFO)
+        self._update_tracking_availability()
 
     def _reset_calibration(self):
         self.area.clear()
         self.gl_widget.clear_calibration_display()
+        self._tracking_running = False
         if hasattr(self, "state_control"):
             self.state_control.change_state('area calibrated', False)
         self._update_status(tr('status.calibration_reset'))
@@ -613,19 +790,25 @@ class MainWindow(QMainWindow):
 
     def _start_tracking(self):
         self._tracking_running = True
+        if hasattr(self, "state_control"):
+            self.state_control.change_state('tracking', True)
         self._update_status(tr('status.tracking_started'))
         self._update_tracking_availability()
 
     def _stop_tracking(self):
         self._tracking_running = False
+        if hasattr(self, "state_control"):
+            self.state_control.change_state('tracking', False)
         self._update_status(tr('status.tracking_stopped'))
         self._update_tracking_availability()
 
     def _update_tracking_availability(self):
         if not hasattr(self, 'start_tracking_action'):
             return
-        roi_set = len(self.roi_array) >= 4 and self.roi_array[2] > 0
-        self.start_tracking_action.setEnabled(roi_set and not self._tracking_running)
+        laser_ready = hasattr(self, 'laser') and self.laser.is_initialized
+        area_ready = hasattr(self, 'area') and self.area.is_set
+        can_start = laser_ready and area_ready and not self._tracking_running
+        self.start_tracking_action.setEnabled(can_start)
         self.stop_tracking_action.setEnabled(self._tracking_running)
 
     def on_roi_selected(self):
@@ -662,6 +845,8 @@ class MainWindow(QMainWindow):
             self._calibration_thread.stop()
         if self.laser:
             self.laser.stop()
+        if hasattr(self, "filter_controller") and self.filter_controller:
+            self.filter_controller.stop()
         if self.detector:
             self.detector.stop_process()
         self.stop_event.set()

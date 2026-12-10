@@ -11,7 +11,14 @@ from tracker.camera import VideoAdapter
 from tracker.utils.shared_objects import SharedBox, SharedPoint
 from tracker.utils.coordinates import Point
 from model.area_selector import AreaSelector, MAX_AREA_POINTS
-from view.overlays import draw_detector_overlays, draw_roi_selection, draw_calibration_area, draw_laser_position, COLOR_LASER_VIRTUAL
+from view.overlays import (
+    draw_detector_overlays,
+    draw_roi_selection,
+    draw_calibration_area,
+    draw_laser_position,
+    draw_laser_search_overlay,
+    COLOR_LASER_VIRTUAL,
+)
 
 VERTEX_SHADER_SOURCE = """
 #version 330 core
@@ -124,6 +131,7 @@ class OpenGLVideoWidget(QOpenGLWidget):
             self._needs_realloc = False
 
         frame = self.adapter.get_copy_video_frame()
+        laser_search_result = self.main_window.process_laser_search(frame)
         frame = draw_detector_overlays(frame, self.main_window.detector)
 
         if self.is_selecting and self.selection_start and self.selection_end:
@@ -142,6 +150,9 @@ class OpenGLVideoWidget(QOpenGLWidget):
             if laser_point is not None:
                 frame = draw_laser_position(frame, (int(laser_point.x), int(laser_point.y)),
                                             COLOR_LASER_VIRTUAL)
+
+        if laser_search_result is not None:
+            frame = draw_laser_search_overlay(frame, *laser_search_result)
 
         h, w = frame.shape[:2]
         self.pbo_idx = (self.pbo_idx + 1) % 2

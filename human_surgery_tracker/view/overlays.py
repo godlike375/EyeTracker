@@ -161,3 +161,27 @@ def draw_info_text(frame: np.ndarray, lines: list, position: tuple = (10, 20)) -
         cv2.putText(frame, line, (x, y + i * 18), cv2.FONT_HERSHEY_SIMPLEX,
                     FONT_SCALE_SMALL, COLOR_TEXT, THICKNESS_THIN)
     return frame
+
+
+def draw_laser_search_overlay(frame: np.ndarray, det, locked: bool, gate_circle) -> np.ndarray:
+    """Draws LaserPatternTracker detection, search gate, and lock state on the frame."""
+    color = COLOR_PUPIL_VALID if locked else COLOR_LASER_VIRTUAL
+    if gate_circle is not None:
+        gx, gy, gr = gate_circle
+        cv2.circle(frame, (int(gx), int(gy)), int(gr), COLOR_CALIBRATION, THICKNESS_THIN)
+    if det is not None:
+        cv2.drawContours(frame, [det.hull], -1, color, THICKNESS_NORMAL)
+        cv2.drawMarker(
+            frame,
+            (int(round(det.cx)), int(round(det.cy))),
+            color,
+            cv2.MARKER_CROSS,
+            18,
+            THICKNESS_NORMAL,
+        )
+        label = f"LASER {'TRACK' if locked else 'SEARCH'} ({int(round(det.cx))}, {int(round(det.cy))})"
+    else:
+        label = f"LASER {'TRACK' if locked else 'SEARCH'}"
+    cv2.putText(frame, label, (10, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                FONT_SCALE_NORMAL, color, THICKNESS_NORMAL, cv2.LINE_AA)
+    return frame

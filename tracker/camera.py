@@ -9,14 +9,15 @@ import cv2
 import numpy
 
 from tracker.utils.fps import FPSCounter, FPSLimiter
-from tracker.utils.image_processing import rotate_frame
+from tracker.utils.image_processing import rotate_frame, flip_frame
 from tracker.utils.shared_objects import SharedFlag
 
 SHM_PREFIX = f"tracker_webcam_shm_"
 
 
 class VideoAdapter:
-    def __init__(self, frame: numpy.ndarray, rotate_degree: Value = None, shm_name: str = None):
+    def __init__(self, frame: numpy.ndarray, rotate_degree: Value = None, shm_name: str = None,
+                 flip_h: Value = None, flip_v: Value = None):
         """
         VideoAdapter для работы с shared memory между процессами.
         
@@ -24,6 +25,8 @@ class VideoAdapter:
             frame: Исходный кадр для определения размеров
             rotate_degree: Value для хранения угла поворота (создается автоматически если None)
             shm_name: Имя shared memory (создается автоматически если None)
+            flip_h: Value для хранения флага отражения по горизонтали
+            flip_v: Value для хранения флага отражения по вертикали
         """
         self.height = frame.shape[0]
         self.width = frame.shape[1]
@@ -31,10 +34,28 @@ class VideoAdapter:
         if rotate_degree is None:
             rotate_degree = Value('i', 0)
         self.rotate_degree = rotate_degree
+        self.flip_h = Value('b', False) if flip_h is None else flip_h
+        self.flip_v = Value('b', False) if flip_v is None else flip_v
         
         self.shm_name = shm_name or f"{SHM_PREFIX}{os.getpid()}_{id(self)}"
         self.shared_memory = SharedMemory(name=self.shm_name, create=shm_name is None, size=frame.size * frame.itemsize)
         self.video_frame = None
+
+    @property
+    def flip_horizontal(self) -> bool:
+        return bool(self.flip_h.value)
+
+    @flip_horizontal.setter
+    def flip_horizontal(self, value: bool):
+        self.flip_h.value = bool(value)
+
+    @property
+    def flip_vertical(self) -> bool:
+        return bool(self.flip_v.value)
+
+    @flip_vertical.setter
+    def flip_vertical(self, value: bool):
+        self.flip_v.value = bool(value)
 
     def setup_video_frame(self):
         if self.video_frame is None:
@@ -43,7 +64,8 @@ class VideoAdapter:
     def get_ref_video_frame(self):
         if self.video_frame is None:
             raise RuntimeError("Video frame not initialized. Call setup_video_frame first.")
-        return rotate_frame(self.video_frame, self.rotate_degree.value)
+        frame = rotate_frame(self.video_frame, self.rotate_degree.value)
+        return flip_frame(frame, horizontal=self.flip_horizontal, vertical=self.flip_vertical)
 
     def get_copy_video_frame(self):
         return numpy.copy(self.get_ref_video_frame())
@@ -53,7 +75,9 @@ class VideoAdapter:
             'shm_name': self.shm_name,
             'height': self.height,
             'width': self.width,
-            'rotate_degree': self.rotate_degree
+            'rotate_degree': self.rotate_degree,
+            'flip_h': self.flip_h,
+            'flip_v': self.flip_v,
         }
 
     @classmethod
@@ -64,6 +88,8 @@ class VideoAdapter:
         adapter.shm_name = transfer_data['shm_name']
         adapter.shared_memory = SharedMemory(name=adapter.shm_name)
         adapter.rotate_degree = transfer_data['rotate_degree']
+        adapter.flip_h = transfer_data.get('flip_h') or Value('b', False)
+        adapter.flip_v = transfer_data.get('flip_v') or Value('b', False)
         adapter.video_frame = None
         adapter.setup_video_frame()
         return adapter

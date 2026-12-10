@@ -24,6 +24,7 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
     'menu.file': {'en': '&File', 'ru': '&Файл'},
     'menu.calibration': {'en': '&Calibration', 'ru': '&Калибровка'},
     'menu.manual': {'en': '&Manual', 'ru': '&Ручное управление'},
+    'menu.filter': {'en': 'Camera &Filter', 'ru': '&Фильтр камеры'},
     'menu.tracking': {'en': '&Tracking', 'ru': '&Слежение'},
     'menu.view': {'en': '&View', 'ru': '&Вид'},
     'menu.language': {'en': '&Language', 'ru': '&Язык'},
@@ -50,9 +51,16 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
     'manual.bottom_right': {'en': 'Move to &Bottom-Right', 'ru': 'В правый &нижний угол'},
     'manual.bottom_left': {'en': 'Move to Bottom-&Left', 'ru': 'В левый &нижний угол'},
 
+    # --- filter ---
+    'filter.set': {'en': '&Set Visible Filter (IR only)', 'ru': '&Установить фильтр (только ИК)'},
+    'filter.remove': {'en': '&Remove Visible Filter (Laser visible)', 'ru': '&Снять фильтр (виден лазер)'},
+    'filter.ir_on': {'en': 'Enable &IR LED', 'ru': '&Включить ИК-подсветку'},
+    'filter.ir_off': {'en': 'Disable IR &LED', 'ru': 'Вы&ключить ИК-подсветку'},
+
     # --- tracking ---
     'tracking.start': {'en': '&Start Tracking', 'ru': '&Начать слежение'},
     'tracking.stop': {'en': '&Stop Tracking', 'ru': '&Остановить слежение'},
+    'tracking.laser_search': {'en': '&Laser Search on Image', 'ru': '&Поиск лазера на изображении'},
 
     # --- view ---
     'view.rotate0': {'en': 'Rotate &0°', 'ru': 'Повернуть на &0°'},
@@ -91,11 +99,15 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
     'set.laser_debug': {'en': 'Laser Debug Mode', 'ru': 'Отладка лазера'},
     'set.virtual_laser': {'en': 'Virtual Laser', 'ru': 'Виртуальный лазер'},
     'set.virtual_laser_speed': {'en': 'Mock Laser Speed', 'ru': 'Скорость mock-лазера'},
+    'set.filter_serial_port': {'en': 'Filter Serial Port', 'ru': 'COM-порт фильтра'},
+    'set.filter_baud_rate': {'en': 'Filter Baud Rate', 'ru': 'Скорость порта фильтра'},
+    'set.filter_debug': {'en': 'Filter Debug Mode', 'ru': 'Отладка фильтра'},
     'set.language': {'en': 'Language', 'ru': 'Язык'},
     'set.section.video': {'en': 'Video', 'ru': 'Видео'},
     'set.section.detection': {'en': 'Detection', 'ru': 'Детекция'},
     'set.section.tracking': {'en': 'Tracking', 'ru': 'Слежение'},
     'set.section.laser': {'en': 'Laser', 'ru': 'Лазер'},
+    'set.section.filter': {'en': 'Camera Filter', 'ru': 'Фильтр камеры'},
     'set.section.overlay': {'en': 'Overlay & Language', 'ru': 'Наложение и язык'},
     'set.use_stabilization': {'en': 'Video Stabilization (EIS)', 'ru': 'Стабилизация видео (EIS)'},
     'set.stabilization_crop': {'en': 'Stabilization Crop (ratio)', 'ru': 'Окно стабилизации (crop)'},
@@ -155,6 +167,9 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
     'tip.yolo_associate': {'en': 'Pick the detection closest to the previous frame instead of the largest mask.', 'ru': 'Выбирать детекцию, ближайшую к прошлому кадру, вместо самой большой маски.'},
     'tip.track_after_yolo': {'en': 'After a YOLO detection, track its box with dlib instead of running YOLO every frame.', 'ru': 'После детекции YOLO трекать её бокс через dlib вместо запуска YOLO каждый кадр.'},
     'tip.yolo_track_frames': {'en': 'Re-run YOLO every N tracked frames (or earlier if tracking is lost).', 'ru': 'Перезапускать YOLO каждые N кадров трекинга (или раньше при потере слежения).'},
+    'tip.filter_serial_port': {'en': 'COM port number of the camera filter controller.', 'ru': 'Номер COM-порта контроллера фильтра камеры.'},
+    'tip.filter_baud_rate': {'en': 'Serial port baud rate of the camera filter controller.', 'ru': 'Скорость COM-порта контроллера фильтра камеры.'},
+    'tip.filter_debug': {'en': 'Emulate camera filter controller without hardware.', 'ru': 'Эмуляция контроллера фильтра камеры без оборудования.'},
 
     # --- status / notification messages ---
     'status.initializing': {'en': 'Initializing...', 'ru': 'Инициализация...'},
@@ -188,6 +203,21 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
     'status.using_camera': {'en': 'Using camera', 'ru': 'Используется камера'},
     'status.stabilization_on': {'en': 'Stabilization enabled', 'ru': 'Стабилизация включена'},
     'status.stabilization_off': {'en': 'Stabilization disabled', 'ru': 'Стабилизация выключена'},
+    'status.laser_search_on': {'en': 'Laser search on image enabled', 'ru': 'Поиск лазера на изображении включён'},
+    'status.laser_search_off': {'en': 'Laser search on image disabled', 'ru': 'Поиск лазера на изображении выключен'},
+    'status.filter_not_connected': {'en': 'Camera filter controller not connected', 'ru': 'Контроллер фильтра камеры не подключён'},
+    'status.filter_set': {'en': 'Visible filter installed (IR only)', 'ru': 'Фильтр видимого спектра установлен (только ИК)'},
+    'status.filter_removed': {'en': 'Visible filter removed (laser visible)', 'ru': 'Фильтр видимого спектра снят (виден лазер)'},
+    'status.ir_led_on': {'en': 'IR LED enabled', 'ru': 'ИК-подсветка включена'},
+    'status.ir_led_off': {'en': 'IR LED disabled', 'ru': 'ИК-подсветка выключена'},
+
+    # --- settings dialog controls ---
+    'set.browse': {'en': 'Browse…', 'ru': 'Обзор…'},
+    'set.choose_yolo_model': {'en': 'Select YOLO Model', 'ru': 'Выберите модель YOLO'},
+    'set.overlay_color': {'en': 'Overlay Color', 'ru': 'Цвет наложения'},
+    'set.choose_color': {'en': 'Choose Color…', 'ru': 'Выбрать цвет…'},
+    'set.restore_defaults': {'en': 'Restore Defaults', 'ru': 'Сбросить по умолчанию'},
+    'set.apply': {'en': 'Apply', 'ru': 'Применить'},
 }
 
 

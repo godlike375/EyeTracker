@@ -8,7 +8,14 @@ import cv2
 
 from PySide6.QtWidgets import QApplication
 
-sys.path.insert(0, '.')
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BASE_DIR.parent
+for p in (str(REPO_ROOT), str(BASE_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
 from tracker.camera import VideoAdapter
 from tracker.utils.stabilizer import OpticalFlowStabilizer
 from view.main_window import MainWindow
@@ -50,7 +57,8 @@ def get_initial_frame_props(video_source=None):
 
 
 def capture_worker(adapter: VideoAdapter, stop_event, source_queue, initial_source,
-                   stabilize_flag=None, stabilize_crop=None, stabilize_window=None):
+                   stabilize_flag=None, stabilize_crop=None, stabilize_window=None,
+                   camera_id_val=None):
     adapter.setup_video_frame()
     current_source = initial_source
     cap = None
@@ -62,7 +70,16 @@ def capture_worker(adapter: VideoAdapter, stop_event, source_queue, initial_sour
             cap.release()
         if stabilizer is not None:
             stabilizer.reset()
-        return cv2.VideoCapture(CAMERA_INDEX if src is None else str(src))
+        if isinstance(src, int):
+            cam_idx = src
+        elif src is None:
+            cam_idx = int(camera_id_val.value) if camera_id_val is not None else CAMERA_INDEX
+        else:
+            cam_idx = str(src)
+        new_cap = cv2.VideoCapture(cam_idx)
+        if isinstance(cam_idx, int) and new_cap.isOpened():
+            new_cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
+        return new_cap
 
     cap = open_cap(current_source)
 
@@ -110,11 +127,12 @@ if __name__ == "__main__":
     stabilize_flag = mp.Value('b', False)
     stabilize_crop = mp.Value('d', 0.85)
     stabilize_window = mp.Value('i', 15)
+    camera_id_val = mp.Value('i', CAMERA_INDEX)
 
     capture_proc = mp.Process(
         target=capture_worker,
         args=(adapter.send_to_process(), stop_event, source_queue, None,
-              stabilize_flag, stabilize_crop, stabilize_window),
+              stabilize_flag, stabilize_crop, stabilize_window, camera_id_val),
         name="Capture"
     )
     capture_proc.start()
@@ -125,7 +143,8 @@ if __name__ == "__main__":
     win = MainWindow(adapter, stop_event, source_queue, roi_array,
                      stabilize_flag=stabilize_flag,
                      stabilize_crop=stabilize_crop,
-                     stabilize_window=stabilize_window)
+                     stabilize_window=stabilize_window,
+                     camera_id_val=camera_id_val)
     win.show()
 
     app.exec()
