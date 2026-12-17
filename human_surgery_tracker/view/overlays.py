@@ -122,6 +122,13 @@ def draw_laser_position(frame: np.ndarray, position: tuple, color=COLOR_LASER) -
     return frame
 
 
+def draw_virtual_laser_spot(frame: np.ndarray, position: tuple) -> np.ndarray:
+    sx, sy = int(position[0]), int(position[1])
+    cv2.circle(frame, (sx, sy), 8, (255, 80, 255), -1)
+    cv2.circle(frame, (sx, sy), 3, (255, 220, 255), -1)
+    return frame
+
+
 def draw_calibration_area(frame: np.ndarray, points: list) -> np.ndarray:
     if len(points) < 2:
         return frame

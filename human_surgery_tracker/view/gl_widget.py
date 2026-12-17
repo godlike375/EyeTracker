@@ -15,7 +15,7 @@ from view.overlays import (
     draw_detector_overlays,
     draw_roi_selection,
     draw_calibration_area,
-    draw_laser_position,
+    draw_virtual_laser_spot,
     draw_laser_search_overlay,
     COLOR_LASER_VIRTUAL,
 )
@@ -131,6 +131,11 @@ class OpenGLVideoWidget(QOpenGLWidget):
             self._needs_realloc = False
 
         frame = self.adapter.get_copy_video_frame()
+        if self.main_window.is_virtual_laser():
+            laser_point = self.main_window.laser_screen_point()
+            if laser_point is not None:
+                frame = draw_virtual_laser_spot(frame, (int(laser_point.x), int(laser_point.y)))
+
         laser_search_result = self.main_window.process_laser_search(frame)
         frame = draw_detector_overlays(frame, self.main_window.detector)
 
@@ -144,12 +149,6 @@ class OpenGLVideoWidget(QOpenGLWidget):
 
         if self.calibration_preview:
             frame = draw_calibration_area(frame, self.calibration_preview)
-
-        if self.main_window.is_virtual_laser():
-            laser_point = self.main_window.laser_screen_point()
-            if laser_point is not None:
-                frame = draw_laser_position(frame, (int(laser_point.x), int(laser_point.y)),
-                                            COLOR_LASER_VIRTUAL)
 
         if laser_search_result is not None:
             frame = draw_laser_search_overlay(frame, *laser_search_result)

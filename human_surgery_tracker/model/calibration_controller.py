@@ -5,6 +5,7 @@ from tracker.camera import VideoAdapter
 from tracker.utils.coordinates import BoundingBox, Point
 from tracker.utils.logger import logger
 
+from .active_laser_detector import ActiveDetectionResult, ActiveLaserDetector
 from .area_controller import AreaController
 from .filter_controller import CameraFilterController
 from .interfaces import Notifier
@@ -14,6 +15,7 @@ from .laser_pattern_tracker import (
     TrackerParams,
     auto_tune_cutoff,
     compute_intensity_map,
+    extract_pattern,
 )
 
 DELAY_SEC = 1 / 30
@@ -46,15 +48,17 @@ class CalibrationController:
         self.on_corner = on_corner
         self.filter_controller = filter_controller
         self._cancel = False
+        self.last_active_detection: Optional[ActiveDetectionResult] = None
 
     def cancel(self):
         self._cancel = True
 
-    def _build_tracker(self) -> Tuple[LaserPatternTracker, TrackerParams]:
+    def _build_tracker(self, use_bg_sub: bool = False) -> Tuple[LaserPatternTracker, TrackerParams]:
         init_frame = self.video_adapter.get_copy_video_frame()
-        cutoff = auto_tune_cutoff(compute_intensity_map(init_frame))
+        cutoff = 0 if use_bg_sub else auto_tune_cutoff(compute_intensity_map(init_frame))
         params = TrackerParams(
             cutoff=cutoff,
+            use_bg_sub=use_bg_sub,
             min_diff=MIN_DIFF,
             min_peak=MIN_PEAK,
             gate_pad=GATE_PAD,
@@ -66,26 +70,19 @@ class CalibrationController:
         return tracker, params
 
     def find_laser_spot_roi(self) -> Optional[BoundingBox]:
-        current = self.laser.current_position
-        farthest = max(self.laser.laser_borders, key=lambda p: p.calc_distance(current))
-        self.laser.set_new_position(farthest)
-
-        tracker, params = self._build_tracker()
-        last_bbox = None
-
-        while not self.laser.controller_is_ready():
-            if self._cancel:
-                return None
-            frame = self.video_adapter.get_copy_video_frame()
-            det, _, _, _ = tracker.step(compute_intensity_map(frame), params)
-            if det is not None:
-                bx, by, bw, bh = det.bbox
-                last_bbox = BoundingBox(int(bx), int(by), int(bx + bw), int(by + bh))
-                if tracker.locked:
-                    return last_bbox
-            sleep(DELAY_SEC)
-
-        return last_bbox
+        detector = ActiveLaserDetector(
+            laser=self.laser,
+            video_adapter=self.video_adapter,
+            settle_sec=SETTLE_SEC,
+            poll_delay_sec=DELAY_SEC,
+            min_diff=MIN_DIFF,
+            cancel_check=lambda: self._cancel,
+        )
+        result = detector.detect()
+        self.last_active_detection = result
+        if result is None:
+            return None
+        return result.roi
 
     def calibrate(self,
                   seed_roi: Optional[BoundingBox] = None,
@@ -111,6 +108,7 @@ class CalibrationController:
             sleep(SETTLE_SEC)
 
         try:
+            self.last_active_detection = None
             if seed_roi is None:
                 progress(5)
                 seed_roi = self.find_laser_spot_roi()
@@ -118,8 +116,16 @@ class CalibrationController:
                     self._notify_error('Не удалось автоматически определить позицию лазера')
                     return False
 
-            tracker, params = self._build_tracker()
-            tracker.seed_from_bbox(seed_roi.left, seed_roi.top, seed_roi.right, seed_roi.bottom)
+            active_res = self.last_active_detection
+            use_active_corners = (
+                active_res is not None
+                and active_res.bg_median is not None
+                and active_res.affine_matrix is not None
+            )
+
+            tracker, params = self._build_tracker(use_bg_sub=False)
+            if not use_active_corners:
+                tracker.seed_from_bbox(seed_roi.x1, seed_roi.y1, seed_roi.x2, seed_roi.y2)
 
             def step_frame():
                 frame = self.video_adapter.get_copy_video_frame()
@@ -136,18 +142,38 @@ class CalibrationController:
                 while not self.laser.controller_is_ready():
                     if self._cancel:
                         return False
-                    step_frame()
+                    if not use_active_corners:
+                        step_frame()
                     sleep(DELAY_SEC)
                 sleep(SETTLE_SEC)
 
                 det = None
-                for _ in range(CONFIRM_NEEDED + 3):
-                    if self._cancel:
-                        return False
-                    det = step_frame()
-                    if det is not None:
-                        break
-                    sleep(DELAY_SEC)
+                if use_active_corners:
+                    mat = active_res.affine_matrix
+                    px = float(mat[0, 0] * border.x + mat[0, 1] * border.y + mat[0, 2])
+                    py = float(mat[1, 0] * border.x + mat[1, 1] * border.y + mat[1, 2])
+                    frame = self.video_adapter.get_copy_video_frame()
+                    imap = compute_intensity_map(frame)
+                    diff = (imap - active_res.bg_median).clip(0.0, 255.0)
+                    h_img, w_img = diff.shape[:2]
+                    pad = max(120, int(0.25 * max(w_img, h_img)))
+                    roi_bbox = (
+                        max(0, int(px - pad)),
+                        max(0, int(py - pad)),
+                        min(w_img, int(px + pad)),
+                        min(h_img, int(py + pad)),
+                    )
+                    det, _, _ = extract_pattern(diff, min_thresh=MIN_DIFF, roi_bbox=roi_bbox)
+                    if det is None:
+                        det, _, _ = extract_pattern(diff, min_thresh=MIN_DIFF)
+                else:
+                    for _ in range(CONFIRM_NEEDED + 3):
+                        if self._cancel:
+                            return False
+                        det = step_frame()
+                        if det is not None:
+                            break
+                        sleep(DELAY_SEC)
 
                 if det is None:
                     self._notify_error(f'Потеряно пятно лазера в углу {index + 1}')

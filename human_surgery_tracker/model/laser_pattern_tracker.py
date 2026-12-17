@@ -113,9 +113,9 @@ def _extract_candidates(
                 continue
             if bright_px / max(1.0, float(mask_area)) < MIN_FILL_DENSITY:
                 continue
-            peak = float(np.max(blurred[y:y + h, x:x + w]))
-            energy = peak * np.sqrt(float(bright_px))
-            items.append((cnt, (x, y, w, h), mean_val, peak, energy))
+            _, peak, _, _ = cv2.minMaxLoc(blurred[y:y + h, x:x + w], mask=cnt_mask)
+            energy = float(peak) * np.sqrt(float(bright_px))
+            items.append((cnt, (x, y, w, h), mean_val, float(peak), energy))
         return items, mask
 
     valid, mask = collect_valid(PEAK_RATIO)
@@ -149,10 +149,11 @@ def _build_detection(
     mx = off_x + m["m10"] / m["m00"]
     my = off_y + m["m01"] / m["m00"]
 
+    _, cluster_peak, _, _ = cv2.minMaxLoc(blurred, mask=clean_mask)
     hull = hull_local + np.array([[[off_x, off_y]]], dtype=hull_local.dtype)
     bbox = cv2.boundingRect(hull)
     area = int(cv2.countNonZero(clean_mask))
-    return PatternDetection(0.5 * (mx + hx), 0.5 * (my + hy), hull, bbox, max_val, area)
+    return PatternDetection(0.5 * (mx + hx), 0.5 * (my + hy), hull, bbox, float(cluster_peak), area)
 
 
 def extract_pattern(
@@ -356,8 +357,9 @@ class LaserPatternTracker:
             self.better_count = 0
             return None
 
-        is_better = cur_det is None or (
-            np.hypot(global_det.cx - cur_det.cx, global_det.cy - cur_det.cy) > self.pattern_radius + 10
+        is_better = (cur_det is None and self.lost_frames >= 2) or (
+            cur_det is not None
+            and np.hypot(global_det.cx - cur_det.cx, global_det.cy - cur_det.cy) > self.pattern_radius + 10
             and (global_det.peak >= cur_det.peak * 1.10 or global_det.peak > cur_det.peak + 12.0)
         )
         if not is_better:

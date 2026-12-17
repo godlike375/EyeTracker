@@ -1,4 +1,5 @@
 import os
+import cv2
 from PySide6.QtWidgets import QMainWindow, QFileDialog, QLabel, QProgressBar, QStatusBar
 from PySide6.QtCore import QTimer, Qt, Signal
 from pathlib import Path
@@ -28,6 +29,7 @@ from view.toast import ToastManager
 from view.log_panel import LogPanel
 from view import i18n
 from view.i18n import tr
+from view.overlays import draw_virtual_laser_spot
 from new_settings import AppSettings
 
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
@@ -324,6 +326,8 @@ class MainWindow(QMainWindow):
         self.calibration_finished.connect(self._on_calibration_finished)
         self.calibration_point.connect(self._on_calibration_point)
         self._calibration_thread = None
+        self._active_calibration = None
+        self._calibration_cancelled = False
         self._laser_config = LaserConfig.from_settings(self.settings)
         self._laser_debug = self.settings.laser_debug
         self._virtual_laser = bool(self.settings.virtual_laser)
@@ -718,6 +722,7 @@ class MainWindow(QMainWindow):
         self.show_progress(True)
         self.set_progress(0)
         self._calibrating = True
+        self._calibration_cancelled = False
         self.gl_widget.clear_calibration_display()
         self._update_status(tr('status.auto_detecting'))
         self._calibration_thread = StoppableThread(target=self._calibration_worker, daemon=True)
@@ -727,18 +732,51 @@ class MainWindow(QMainWindow):
         self.error_handler.handle_exceptions(self._do_auto_calibration)()
 
     def _do_auto_calibration(self):
-        ok = self.calibration.calibrate(
-            on_progress=lambda value: self.calibration_progress.emit(value)
-        )
-        self.calibration_finished.emit(ok)
+        if self._virtual_laser:
+            class _VirtualSpotVideoAdapter:
+                def __init__(self, base_adapter, vlaser):
+                    self._base = base_adapter
+                    self._vlaser = vlaser
+
+                def get_copy_video_frame(self):
+                    frame = self._base.get_copy_video_frame()
+                    pt = self._vlaser.current_screen_point()
+                    if pt is not None:
+                        draw_virtual_laser_spot(frame, (int(pt.x), int(pt.y)))
+                    return frame
+
+            calib = CalibrationController(
+                laser=self.laser,
+                area=self.area,
+                video_adapter=_VirtualSpotVideoAdapter(self.adapter, self.laser),
+                notifier=self,
+                spot_provider=None,
+                on_corner=lambda index, point: self.calibration_point.emit(index, int(point.x), int(point.y)),
+                filter_controller=self.filter_controller,
+            )
+            self._active_calibration = calib
+        else:
+            self._active_calibration = self.calibration
+
+        try:
+            ok = self._active_calibration.calibrate(
+                on_progress=lambda value: self.calibration_progress.emit(value)
+            )
+            self.calibration_finished.emit(ok)
+        finally:
+            self._active_calibration = None
 
     def _cancel_calibration(self):
+        self._calibration_cancelled = True
+        if self._active_calibration is not None:
+            self._active_calibration.cancel()
         self.calibration.cancel()
         if self._calibration_thread is not None:
             self._calibration_thread.stop()
         self._calibrating = False
         self.show_progress(False)
         self.set_progress(0)
+        self.gl_widget.clear_calibration_display()
         self._update_status(tr('status.calibration_cancelled'))
 
     def _on_calibration_point(self, index, x, y):
@@ -748,7 +786,10 @@ class MainWindow(QMainWindow):
         self.show_progress(False)
         self.set_progress(0)
         self._calibrating = False
-        self._update_status(tr('status.calibration_complete') if ok else tr('status.calibration_failed'))
+        if self._calibration_cancelled and not ok:
+            self._update_status(tr('status.calibration_cancelled'))
+        else:
+            self._update_status(tr('status.calibration_complete') if ok else tr('status.calibration_failed'))
         if ok:
             self.state_control.change_state('area calibrated')
             self.notify(tr('status.coordinate_calibrated'), StatusMessage.INFO)
