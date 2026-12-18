@@ -271,7 +271,7 @@ class MainWindow(QMainWindow):
         self.log_panel.setVisible(checked)
 
     def _reset_laser_search(self):
-        self._laser_search_tracker = LaserPatternTracker(max_lost_frames=12, confirm_needed=2) if self._laser_search_enabled else None
+        self._laser_search_tracker = LaserPatternTracker(max_lost_frames=12, confirm_needed=10) if self._laser_search_enabled else None
         self._laser_search_params = None
 
     def _toggle_laser_search(self, checked: bool):
@@ -285,7 +285,7 @@ class MainWindow(QMainWindow):
             return None
         raw_map = compute_intensity_map(frame)
         if self._laser_search_tracker is None:
-            self._laser_search_tracker = LaserPatternTracker(max_lost_frames=12, confirm_needed=2)
+            self._laser_search_tracker = LaserPatternTracker(max_lost_frames=12, confirm_needed=10)
         if self._laser_search_params is None:
             cutoff = auto_tune_cutoff(raw_map)
             self._laser_search_params = TrackerParams(

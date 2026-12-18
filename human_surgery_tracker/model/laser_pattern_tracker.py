@@ -10,6 +10,12 @@ MIN_CONTOUR_AREA = 3
 MIN_LOCK_AREA = 4
 MAX_FRAME_AREA_RATIO = 0.80
 MIN_FILL_DENSITY = 0.45
+SWITCH_BRIGHTER_RATIO = 1.025
+SWITCH_BRIGHTER_DELTA = 4.0
+LOST_SWITCH_FRAMES = 6
+BG_MASK_PAD_PX = 12
+BG_MASK_PAD_RATIO = 0.25
+MIN_MOVING_SPEED = 1.5
 
 
 @dataclass
@@ -183,7 +189,7 @@ def extract_pattern(
 class LaserPatternTracker:
     """Конечный автомат SEARCH -> TRACK с кластеризацией сонаправленных контуров и переключением на более яркий объект."""
 
-    def __init__(self, max_lost_frames: int = 12, confirm_needed: int = 2):
+    def __init__(self, max_lost_frames: int = 12, confirm_needed: int = 10):
         self.max_lost_frames = max_lost_frames
         self.confirm_needed = confirm_needed
         self.bg_map: Optional[np.ndarray] = None
@@ -269,24 +275,22 @@ class LaserPatternTracker:
                 self.prev_contours = []
             return None, max_val, full_resp
 
-        main_item = max(valid, key=lambda item: item[4])
-        _, (mx0, my0, mw0, mh0), main_mean, main_peak, _ = main_item
-        main_cx, main_cy = mx0 + mw0 * 0.5, my0 + mh0 * 0.5
-        max_link_dist = max(60.0, max(mw0, mh0) * 2.0)
-
         tracked_now = []
-        main_vel = (0.0, 0.0)
-        for item in valid:
-            cnt, (x, y, w, h), mean_val, peak, _ = item
+        for cnt, (x, y, w, h), mean_val, peak, energy in valid:
             gx, gy = off_x + x + w * 0.5, off_y + y + h * 0.5
             vx, vy, pcoh = self._match_prev_contour(gx, gy, peak)
-            tracked_now.append((cnt, (x, y, w, h), mean_val, peak, gx, gy, vx, vy, pcoh))
-            if item is main_item:
-                main_vel = (vx, vy)
+            tracked_now.append((cnt, (x, y, w, h), mean_val, peak, gx, gy, vx, vy, pcoh, energy))
+
+        moving = [e for e in tracked_now if np.hypot(e[6], e[7]) >= MIN_MOVING_SPEED]
+        main_entry = max(moving or tracked_now, key=lambda e: e[9])
+        _, (mx0, my0, mw0, mh0), main_mean, main_peak, _, _, mvx, mvy, _, _ = main_entry
+        main_cx, main_cy = mx0 + mw0 * 0.5, my0 + mh0 * 0.5
+        max_link_dist = max(60.0, max(mw0, mh0) * 2.0)
+        main_vel = (mvx, mvy)
 
         linked = []
         new_prev = []
-        for cnt, (x, y, w, h), mean_val, peak, gx, gy, vx, vy, pcoh in tracked_now:
+        for cnt, (x, y, w, h), mean_val, peak, gx, gy, vx, vy, pcoh, _ in tracked_now:
             near_main = np.hypot((x + w * 0.5) - main_cx, (y + h * 0.5) - main_cy) <= max_link_dist
             same_peak = peak >= main_peak * PEAK_RATIO
             same_dir = same_peak and self._moves_together((vx, vy), main_vel)
@@ -357,10 +361,13 @@ class LaserPatternTracker:
             self.better_count = 0
             return None
 
-        is_better = (cur_det is None and self.lost_frames >= 2) or (
+        is_better = (cur_det is None and self.lost_frames >= LOST_SWITCH_FRAMES) or (
             cur_det is not None
             and np.hypot(global_det.cx - cur_det.cx, global_det.cy - cur_det.cy) > self.pattern_radius + 10
-            and (global_det.peak >= cur_det.peak * 1.10 or global_det.peak > cur_det.peak + 12.0)
+            and (
+                global_det.peak >= cur_det.peak * SWITCH_BRIGHTER_RATIO
+                or global_det.peak > cur_det.peak + SWITCH_BRIGHTER_DELTA
+            )
         )
         if not is_better:
             self.better_pos = None
@@ -425,9 +432,20 @@ class LaserPatternTracker:
             self.reset_track()
 
     def _update_background(self, raw_map: np.ndarray, det: Optional[PatternDetection], bg_alpha: float):
-        if det is not None:
+        bg_mask = None
+        if det is not None or (self.locked and self.track_pos is not None):
             bg_mask = np.full(raw_map.shape, 255, dtype=np.uint8)
-            cv2.drawContours(bg_mask, [det.hull], -1, 0, thickness=-1)
-            cv2.accumulateWeighted(raw_map, self.bg_map, bg_alpha, mask=bg_mask)
-        else:
-            cv2.accumulateWeighted(raw_map, self.bg_map, bg_alpha)
+            if det is not None:
+                _, _, bw, bh = det.bbox
+                spot_size = max(bw, bh)
+            else:
+                spot_size = self.pattern_radius * 2
+            pad_thickness = max(BG_MASK_PAD_PX, int(round(spot_size * BG_MASK_PAD_RATIO)))
+            if det is not None:
+                cv2.drawContours(bg_mask, [det.hull], -1, 0, thickness=-1)
+                cv2.drawContours(bg_mask, [det.hull], -1, 0, thickness=pad_thickness)
+            if self.locked and self.track_pos is not None:
+                cx, cy = int(round(self.track_pos[0])), int(round(self.track_pos[1]))
+                rad = max(12, int(self.pattern_radius) + pad_thickness // 2)
+                cv2.circle(bg_mask, (cx, cy), rad, 0, thickness=-1)
+        cv2.accumulateWeighted(raw_map, self.bg_map, bg_alpha, mask=bg_mask)
